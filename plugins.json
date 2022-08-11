@@ -1,0 +1,66 @@
+[
+    {
+        "iconUrl": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/Dizilla.png",
+        "fileHash": "sha256-5aea06a51267a660cb655530d0b0b23316931ff121047cf69d83421d6b8108d2",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/amilqarayev41/Turkish-Repo",
+        "fileSize": 51206,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Amil"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Anime",
+            "Cartoon"
+        ],
+        "version": 2,
+        "internalName": "Dizilla",
+        "description": "Dizilla",
+        "url": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/Dizilla.cs3",
+        "name": "Dizilla"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/ElisWorld.png",
+        "fileHash": "sha256-0adfaf8ce19ae3de13a94ee2f744abb279a1a6dfe5222ae2e88f8edd2f07ee51",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/amilqarayev41/Turkish-Repo",
+        "fileSize": 52021,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "Amil"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "Anime",
+            "Movie"
+        ],
+        "version": 5,
+        "internalName": "ElisWorld",
+        "description": "ElisWorld",
+        "url": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/ElisWorld.cs3",
+        "name": "ElisWorld"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/FullHDFilmizlesene.png",
+        "fileHash": "sha256-5cd39e228a2648778e37026a5b8bcef94c6800007759eddc83d85327e85e8080",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/amilqarayev41/Turkish-Repo",
+        "fileSize": 45769,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Amil"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 2,
+        "internalName": "FullHDFilmizlesene",
+        "description": "FullHDFilmizlesene",
+        "url": "https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/FullHDFilmizlesene.cs3",
+        "name": "FullHDFilmizlesene"
+    }
+]
