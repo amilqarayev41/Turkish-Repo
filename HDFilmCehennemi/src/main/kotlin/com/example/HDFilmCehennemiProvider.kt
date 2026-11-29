@@ -1,14 +1,20 @@
 package com.example
 
 import android.util.Base64
+import android.webkit.CookieManager
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
+import com.lagradost.nicehttp.NiceResponse
+import okhttp3.Interceptor
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
-import okhttp3.Interceptor
+import java.net.URI
+import java.net.URLEncoder
 
 class HDFilmCehennemiProvider : MainAPI() {
     override var mainUrl = "https://www.hdfilmcehennemi.nl"
@@ -17,6 +23,32 @@ class HDFilmCehennemiProvider : MainAPI() {
     override var lang = "tr"
     override val hasQuickSearch = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+
+    companion object {
+        private const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+
+    private val cfKiller by lazy { CloudflareKiller() }
+
+    private suspend fun cfGet(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        referer: String? = null,
+    ): NiceResponse {
+        var response = app.get(url, headers = headers, referer = referer, interceptor = cfKiller)
+        if (response.code == 403 || response.code == 503) {
+            try {
+                val host = URI(url).host
+                if (!host.isNullOrBlank()) {
+                    cfKiller.savedCookies.remove(host)
+                }
+                CookieManager.getInstance()?.removeAllCookies(null)
+            } catch (_: Exception) {}
+            response = app.get(url, headers = headers, referer = referer, interceptor = cfKiller)
+        }
+        return response
+    }
 
     // ======================== Main-page sections ========================
 
@@ -32,7 +64,7 @@ class HDFilmCehennemiProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page > 1) "${request.data}sayfa-$page/" else request.data
-        val document = app.get(url).document
+        val document = cfGet(url).document
 
         val items = document.select("div.section-content a.poster, div.slider-container a.poster")
             .mapNotNull { it.toSearchResult() }
@@ -52,8 +84,9 @@ class HDFilmCehennemiProvider : MainAPI() {
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val response = app.get(
-            "$mainUrl/search?q=$query",
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val response = cfGet(
+            "$mainUrl/search/?q=$encoded",
             headers = mapOf("X-Requested-With" to "fetch"),
         ).parsedSafe<SearchResults>() ?: return emptyList()
 
@@ -65,8 +98,12 @@ class HDFilmCehennemiProvider : MainAPI() {
                 doc.selectFirst("img")?.attr("src")
                     ?: doc.selectFirst("img")?.attr("data-src")
             )?.replace("/thumb/", "/list/")
+            val type = if (
+                href.contains("/dizi/") ||
+                doc.selectFirst("span.type")?.text()?.contains("Dizi", ignoreCase = true) == true
+            ) TvType.TvSeries else TvType.Movie
 
-            newMovieSearchResponse(title, href, TvType.Movie) {
+            newMovieSearchResponse(title, href, type) {
                 this.posterUrl = posterUrl
             }
         }
@@ -75,7 +112,7 @@ class HDFilmCehennemiProvider : MainAPI() {
     // ======================== Detail / load ==============================
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url).document
+        val document = cfGet(url).document
 
         val title = document.selectFirst("h1.section-title")?.text()
             ?.substringBefore(" izle")?.trim() ?: return null
@@ -372,12 +409,9 @@ class HDFilmCehennemiProvider : MainAPI() {
         }
 
         val pageText = try {
-            app.get(
+            cfGet(
                 url,
                 referer = "$mainUrl/",
-                headers = mapOf(
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
             ).text
         } catch (_: Exception) {
             return
@@ -496,6 +530,19 @@ class HDFilmCehennemiProvider : MainAPI() {
 
         if (!videoUrl.isNullOrBlank() && (videoUrl.contains(".m3u8") || videoUrl.contains(".mp4"))) {
             val linkType = if (videoUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            val ua = WebViewResolver.webViewUserAgent ?: DEFAULT_USER_AGENT
+            val linkHeaders = mutableMapOf(
+                "Referer" to "$mainUrl/",
+                "Origin" to mainUrl,
+                "User-Agent" to ua,
+            )
+            try {
+                val host = URI(videoUrl).host
+                val cookies = if (!host.isNullOrBlank()) cfKiller.savedCookies[host] else null
+                if (!cookies.isNullOrEmpty()) {
+                    linkHeaders["Cookie"] = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                }
+            } catch (_: Exception) {}
             callback.invoke(
                 newExtractorLink(
                     source,
@@ -504,11 +551,7 @@ class HDFilmCehennemiProvider : MainAPI() {
                     linkType,
                 ) {
                     this.referer = "$mainUrl/"
-                    this.headers = mapOf(
-                        "Referer" to "$mainUrl/",
-                        "Origin" to mainUrl,
-                        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                    )
+                    this.headers = linkHeaders
                     this.quality = Qualities.Unknown.value
                 }
             )
@@ -539,12 +582,7 @@ class HDFilmCehennemiProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val document = app.get(
-            data,
-            headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            )
-        ).document
+        val document = cfGet(data).document
         val processedPlayerIds = mutableSetOf<String>()
 
         fun normalizePlayerUrl(rawUrl: String): String {
@@ -590,10 +628,9 @@ class HDFilmCehennemiProvider : MainAPI() {
 
         for ((source, videoID) in altButtons) {
             try {
-                val apiResp = app.get(
+                val apiResp = cfGet(
                     "$mainUrl/video/$videoID/",
                     headers = mapOf(
-                        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         "Content-Type" to "application/json",
                         "X-Requested-With" to "fetch",
                     ),
@@ -623,14 +660,18 @@ class HDFilmCehennemiProvider : MainAPI() {
             val request = chain.request()
             val builder = request.newBuilder()
             val url = request.url.toString()
+            val ua = WebViewResolver.webViewUserAgent ?: DEFAULT_USER_AGENT
             if (url.contains("rapidrame") || url.contains("hdfilmcehennemi")) {
                 builder.header("Referer", "$mainUrl/")
                 builder.header("Origin", mainUrl)
-                builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                builder.header("User-Agent", ua)
             } else {
                 val referer = if (extractorLink.referer.isNotBlank()) extractorLink.referer else "$mainUrl/"
                 builder.header("Referer", referer)
-                builder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                builder.header("User-Agent", ua)
+            }
+            cfKiller.savedCookies[request.url.host]?.takeIf { it.isNotEmpty() }?.let { cookies ->
+                builder.header("Cookie", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
             }
             extractorLink.headers.forEach { (key, value) ->
                 builder.header(key, value)
