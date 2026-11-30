@@ -41,7 +41,6 @@ https://raw.githubusercontent.com/amilqarayev41/Turkish-Repo/builds/repo.json
 | **Dizilla** | Series, Anime, Cartoons | Turkish and international TV series, cartoons, and anime. |
 | **ElisWorld** | Cartoons, Animation | Cartoon network, adult animations, and animated movies with multi-language subtitle and download support. |
 | **FullHDFilmizlesene** | Movies | Turkish dubbed (TR Dublaj) and subtitled (TR Altyazı) movies with RapidVid & multi-server support. |
-| **HDFilmCehennemi** | Movies | Turkish dubbed and subtitled movies with direct streaming and download support. |
 
 ---
 
