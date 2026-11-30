@@ -25,6 +25,7 @@ class FullHDFilmizleseneProvider : MainAPI() {
     companion object {
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        private const val TMDB_KEY = "68e094699525b18a70bab2f86b1fa706"
         private val mapper = jacksonObjectMapper()
     }
 
@@ -271,7 +272,138 @@ class FullHDFilmizleseneProvider : MainAPI() {
             }
         }
 
+        // RapidVid /vx/ splits video & audio (#EXT-X-MEDIA:TYPE=AUDIO), which CloudStream's
+        // built-in HLS downloader cannot mux. Add a muxed single-track HLS source for downloads.
+        try {
+            extractDownloadableHexa(html, callback)
+        } catch (_: Exception) {}
+
         return true
+    }
+
+    private data class HexaDecResponse(
+        @JsonProperty("result") val result: HexaResult? = null,
+    )
+
+    private data class HexaResult(
+        @JsonProperty("sources") val sources: List<HexaSource>? = null,
+    )
+
+    private data class HexaSource(
+        @JsonProperty("server") val server: String? = null,
+        @JsonProperty("url") val url: String? = null,
+    )
+
+    private suspend fun extractDownloadableHexa(
+        html: String,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val origTitle = Regex(""""alternateName"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: Regex(""""name"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)?.trim()
+                ?.takeIf { it.isNotBlank() }
+            ?: return false
+        val year = Regex(""""datePublished"\s*:\s*"(\d{4})""").find(html)?.groupValues?.get(1)
+            ?: Regex("""\((\d{4})\)""").find(html)?.groupValues?.get(1)
+
+        val encoded = URLEncoder.encode(origTitle, "UTF-8")
+        var tmdbId: String? = null
+        if (!year.isNullOrBlank()) {
+            val json = app.get(
+                "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_KEY&query=$encoded&year=$year",
+                timeout = 10L
+            ).text
+            tmdbId = Regex(""""id"\s*:\s*(\d+)""").find(json)?.groupValues?.get(1)
+        }
+        if (tmdbId == null) {
+            val json = app.get(
+                "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_KEY&query=$encoded",
+                timeout = 10L
+            ).text
+            tmdbId = Regex(""""id"\s*:\s*(\d+)""").find(json)?.groupValues?.get(1)
+        }
+        if (tmdbId == null) return false
+
+        val capHeaders = mapOf(
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Origin" to "https://hexa.su",
+            "Referer" to "https://hexa.su/",
+            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 OPR/129.0.0.0 (Edition std-2)"
+        )
+        val chText = app.post("https://cap.hexa.su/15d2cf0395/challenge", headers = capHeaders, timeout = 10L).text
+        val chMap = tryParseJson<Map<String, Any?>>(chText) ?: return false
+
+        val encText = app.post(
+            "https://enc-dec.app/api/enc-hexa",
+            headers = mapOf("User-Agent" to USER_AGENT),
+            json = mapOf("challenge_data" to chMap),
+            timeout = 15L
+        ).text
+        val encResult = tryParseJson<Map<String, Any?>>(encText)?.get("result") ?: return false
+
+        val redeemText = app.post(
+            "https://cap.hexa.su/15d2cf0395/redeem",
+            headers = capHeaders,
+            json = encResult,
+            timeout = 10L
+        ).text
+        val capToken = tryParseJson<Map<String, Any?>>(redeemText)?.get("token")?.toString() ?: return false
+
+        val keyBytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(keyBytes)
+        val apiKey = keyBytes.joinToString("") { "%02x".format(it) }
+
+        val encrypted = app.get(
+            "https://theemoviedb.hexa.su/api/tmdb/movie/$tmdbId/images",
+            headers = mapOf(
+                "User-Agent" to USER_AGENT,
+                "Referer" to "https://hexa.su/",
+                "Accept" to "text/plain",
+                "X-Fingerprint-Lite" to "e9136c41504646444",
+                "X-Cap-Token" to capToken,
+                "X-Api-Key" to apiKey
+            ),
+            timeout = 15L
+        ).text
+
+        val decText = app.post(
+            "https://enc-dec.app/api/dec-hexa",
+            headers = mapOf("User-Agent" to USER_AGENT),
+            json = mapOf("text" to encrypted, "key" to apiKey),
+            timeout = 15L
+        ).text
+        val decResp = tryParseJson<HexaDecResponse>(decText) ?: return false
+        val streamHeaders = mapOf(
+            "user-agent" to USER_AGENT,
+            "referer" to "https://hexa.su/",
+            "origin" to "https://hexa.su"
+        )
+        var added = false
+        decResp.result?.sources?.forEach { src ->
+            val streamUrl = src.url ?: return@forEach
+            val srv = src.server?.lowercase() ?: ""
+            if (srv == "echo") return@forEach
+            try {
+                val res = app.get(streamUrl, headers = streamHeaders, timeout = 8L)
+                if (res.code != 200) return@forEach
+                val body = res.text
+                if (!body.contains("#EXTM3U") || body.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)) return@forEach
+                callback.invoke(
+                    newExtractorLink(
+                        "$name - Downloadable (${srv.uppercase()} + TR Altyazı)",
+                        "$name - Downloadable (${srv.uppercase()} + TR Altyazı)",
+                        streamUrl,
+                        ExtractorLinkType.M3U8,
+                    ) {
+                        this.referer = "https://hexa.su/"
+                        this.headers = streamHeaders
+                        this.quality = Qualities.P1080.value
+                    }
+                )
+                added = true
+            } catch (_: Exception) {}
+        }
+        return added
     }
 
     private fun collectDecodedTargets(
@@ -367,11 +499,12 @@ class FullHDFilmizleseneProvider : MainAPI() {
             ) {
                 this.referer = "https://rapidvid.org/"
                 this.headers = mapOf(
-                    "Referer" to "https://rapidvid.org/",
-                    "Origin" to "https://rapidvid.org",
-                    "User-Agent" to USER_AGENT,
+                    "referer" to "https://rapidvid.org/",
+                    "origin" to "https://rapidvid.org",
+                    "user-agent" to USER_AGENT,
                 )
-                this.quality = Qualities.Unknown.value
+                // Keep lower than muxed downloadable link so CloudStream picks downloadable HLS first
+                this.quality = Qualities.P720.value
             }
         )
     }

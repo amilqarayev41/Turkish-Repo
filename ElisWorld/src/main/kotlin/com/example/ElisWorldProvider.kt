@@ -201,8 +201,8 @@ class ElisWorldProvider : MainAPI() {
                 ) {
                     this.referer = "$mainUrl/"
                     this.headers = mapOf(
-                        "Referer" to "$mainUrl/",
-                        "User-Agent" to USER_AGENT
+                        "referer" to "$mainUrl/",
+                        "user-agent" to USER_AGENT
                     )
                     this.quality = Qualities.P360.value
                 }
@@ -223,7 +223,7 @@ class ElisWorldProvider : MainAPI() {
         val isMovie = data.contains("/movies/") || (season == null && episode == null)
 
         if (tmdbId != null) {
-            // 3. Hexa API (HLS M3U8 stream) - H.264, multi-resolution, fully downloadable in CloudStream
+            // 3. Hexa API (HLS M3U8 stream) - validates muxed audio+video so CloudStream can download it
             try {
                 if (extractHexaApi(tmdbId, isMovie, season, episode, callback)) {
                     foundLinks = true
@@ -238,9 +238,9 @@ class ElisWorldProvider : MainAPI() {
                     val playlist = stream.playlist
                     if (!playlist.isNullOrBlank()) {
                         val linkHeaders = mutableMapOf(
-                            "User-Agent" to USER_AGENT,
-                            "Referer" to "https://vidlink.pro/",
-                            "Origin" to "https://vidlink.pro"
+                            "user-agent" to USER_AGENT,
+                            "referer" to "https://vidlink.pro/",
+                            "origin" to "https://vidlink.pro"
                         )
                         stream.playlistHeaders?.forEach { (k, v) -> linkHeaders[k] = v }
                         val linkType = when {
@@ -249,8 +249,7 @@ class ElisWorldProvider : MainAPI() {
                             else -> ExtractorLinkType.VIDEO
                         }
                         val heightStr = Regex("""_(\d{3,4})_h26[45]_""").find(playlist)?.groupValues?.get(1)
-                        val qualityVal = if (heightStr != null) getQualityFromName(heightStr) else Qualities.Unknown.value
-                        val label = if (heightStr != null) "$name - VidLink (${heightStr}p)" else "$name - VidLink"
+                        val label = if (heightStr != null) "$name - VidLink (${heightStr}p Stream)" else "$name - VidLink (Stream)"
 
                         callback.invoke(
                             newExtractorLink(
@@ -261,7 +260,8 @@ class ElisWorldProvider : MainAPI() {
                             ) {
                                 this.referer = "https://vidlink.pro/"
                                 this.headers = linkHeaders
-                                this.quality = qualityVal
+                                // Keep DASH lower priority than downloadable HLS/MP4
+                                this.quality = Qualities.P360.value
                             }
                         )
                         foundLinks = true
@@ -357,26 +357,62 @@ class ElisWorldProvider : MainAPI() {
             timeout = 15L
         ).text
         val decResp = tryParseJson<HexaDecResponse>(decText) ?: return false
-        var added = false
+        val streamHeaders = mapOf(
+            "user-agent" to USER_AGENT,
+            "referer" to "https://hexa.su/",
+            "origin" to "https://hexa.su"
+        )
+
+        val muxedLinks = mutableListOf<Pair<String, String>>()
+        val splitLinks = mutableListOf<Pair<String, String>>()
+
         decResp.result?.sources?.forEach { src ->
             val streamUrl = src.url ?: return@forEach
             val srv = src.server?.lowercase() ?: ""
-            // Skip echo (frequently times out); alpha and delta are fast downloadable HLS streams
             if (srv == "echo") return@forEach
+            try {
+                val res = app.get(streamUrl, headers = streamHeaders, timeout = 8L)
+                if (res.code != 200) return@forEach
+                val body = res.text
+                if (!body.contains("#EXTM3U")) return@forEach
+                val isSplitAudio = body.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
+                if (isSplitAudio) {
+                    splitLinks.add(srv to streamUrl)
+                } else {
+                    muxedLinks.add(srv to streamUrl)
+                }
+            } catch (_: Exception) {}
+        }
+
+        var added = false
+        // Emit muxed downloadable HLS first at highest priority
+        for ((srv, streamUrl) in muxedLinks) {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = "$name - Hexa (${srv.uppercase()} HLS)",
+                    name = "$name - Hexa (${srv.uppercase()} Downloadable)",
                     url = streamUrl,
                     type = ExtractorLinkType.M3U8
                 ) {
                     this.referer = "https://hexa.su/"
-                    this.headers = mapOf(
-                        "User-Agent" to USER_AGENT,
-                        "Referer" to "https://hexa.su/",
-                        "Origin" to "https://hexa.su"
-                    )
+                    this.headers = streamHeaders
                     this.quality = Qualities.P1080.value
+                }
+            )
+            added = true
+        }
+        // Emit split-audio HLS at lower priority for streaming backup only
+        for ((srv, streamUrl) in splitLinks) {
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "$name - Hexa (${srv.uppercase()} Stream)",
+                    url = streamUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://hexa.su/"
+                    this.headers = streamHeaders
+                    this.quality = Qualities.P480.value
                 }
             )
             added = true

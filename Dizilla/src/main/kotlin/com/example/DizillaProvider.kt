@@ -6,6 +6,8 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import okhttp3.Interceptor
 import org.jsoup.nodes.Element
+import java.net.URI
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -20,6 +22,7 @@ class DizillaProvider : MainAPI() {
 
     companion object {
         const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        const val TMDB_KEY = "68e094699525b18a70bab2f86b1fa706"
     }
 
     override val mainPage = mainPageOf(
@@ -185,79 +188,160 @@ class DizillaProvider : MainAPI() {
         }
 
         var foundLinks = false
+        var foundMuxedDownloadable = false
+        val seenUrls = mutableSetOf<String>()
 
         for (source in sourcesList) {
-            val src = source.src ?: continue
+            val src = source.src?.trim() ?: continue
+            if (!seenUrls.add(src)) continue
             val label = listOfNotNull(source.name, source.langLabel).joinToString(" - ")
 
             if (src.contains("pichive")) {
-                val ok = extractPichive(src, data, label, subtitleCallback, callback)
-                if (ok) foundLinks = true
+                val res = extractPichive(src, data, label, subtitleCallback, callback)
+                if (res.first) foundLinks = true
+                if (res.second) foundMuxedDownloadable = true
             } else {
-                val ok = loadExtractor(src, data, subtitleCallback, callback)
-                if (ok) foundLinks = true
+                try {
+                    val ok = loadExtractor(src, data, subtitleCallback, callback)
+                    if (ok) foundLinks = true
+                } catch (_: Exception) {}
             }
+        }
+
+        // If no muxed downloadable HLS (e.g. PUB+) was found, add a muxed Hexa HLS stream
+        // so CloudStream's downloader (which rejects split-audio PUB streams) can download the episode
+        if (!foundMuxedDownloadable) {
+            try {
+                val seriesTitle = Regex(""""seriesTitle"\s*:\s*"([^"]+)"""").find(fullRscText)?.groupValues?.get(1)
+                    ?: document.selectFirst("h1")?.text()?.substringBefore(" 1.")?.substringBefore(" Sezon")?.trim()
+                val season = Regex(""""season"\s*:\s*(\d+)""").find(fullRscText)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""-(\d+)-sezon""").find(data)?.groupValues?.get(1)?.toIntOrNull()
+                val episode = Regex(""""episode"\s*:\s*(\d+)""").find(fullRscText)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""-(\d+)-bolum""").find(data)?.groupValues?.get(1)?.toIntOrNull()
+
+                if (!seriesTitle.isNullOrBlank() && season != null && episode != null) {
+                    val tmdbId = searchTmdbTvId(seriesTitle)
+                    if (tmdbId != null && extractHexaMuxed(tmdbId, season, episode, callback)) {
+                        foundLinks = true
+                    }
+                }
+            } catch (_: Exception) {}
         }
 
         return foundLinks
     }
 
+    /**
+     * Returns Pair(foundAnyLink, foundMuxedDownloadableLink).
+     */
     private suspend fun extractPichive(
         iframeUrl: String,
         referer: String,
         label: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
+    ): Pair<Boolean, Boolean> {
         return try {
-            val iframeHtml = app.get(
+            val uri = URI(iframeUrl)
+            val origin = "${uri.scheme}://${uri.host}"
+            val iframeResp = app.get(
                 iframeUrl,
                 headers = mapOf(
                     "User-Agent" to USER_AGENT,
                     "Referer" to referer
-                )
-            ).text
+                ),
+                timeout = 12L
+            )
+            if (iframeResp.code != 200) return false to false
+            val iframeHtml = iframeResp.text
 
-            // 1. Extract NP_GATE function from iframe
+            // Format A: pichive.online (PUB+) -> openPlayer('...') -> source2.php?v=... (muxed HLS, downloadable!)
+            val openPlayerArg = Regex("""openPlayer\s*\(\s*['"]([^'"]+)['"]""").find(iframeHtml)?.groupValues?.get(1)
+            if (!openPlayerArg.isNullOrBlank()) {
+                val s2Text = app.get(
+                    "$origin/source2.php?v=$openPlayerArg",
+                    headers = mapOf(
+                        "User-Agent" to USER_AGENT,
+                        "Referer" to iframeUrl,
+                        "X-Requested-With" to "XMLHttpRequest"
+                    ),
+                    timeout = 12L
+                ).text
+                val s2 = tryParseJson<Source2Response>(s2Text)
+                var addedAny = false
+                var addedMuxed = false
+                val streamHeaders = mapOf(
+                    "referer" to "$origin/",
+                    "origin" to origin,
+                    "user-agent" to USER_AGENT
+                )
+                s2?.playlist?.forEach { plItem ->
+                    plItem.sources?.forEach { srcItem ->
+                        val rawFile = srcItem.file?.trim() ?: return@forEach
+                        val masterUrl = rawFile.replace("m.php", "master.m3u8")
+                        val srcTitle = srcItem.title?.takeIf { it.isNotBlank() } ?: label
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = "$name - $srcTitle (Downloadable)",
+                                url = masterUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$origin/"
+                                this.headers = streamHeaders
+                                this.quality = Qualities.P1080.value
+                            }
+                        )
+                        addedAny = true
+                        addedMuxed = true
+                    }
+                    plItem.tracks?.forEach { tr ->
+                        val f = tr.file?.takeIf { it.isNotBlank() } ?: return@forEach
+                        if (tr.kind != null && tr.kind != "captions" && tr.kind != "subtitles") return@forEach
+                        subtitleCallback.invoke(SubtitleFile(tr.label ?: "Altyazı", fixUrl(f)))
+                    }
+                }
+                if (addedAny) return true to addedMuxed
+            }
+
+            // Format B: four.pichive.online (PUB) -> window.NP_GATE + window.NP_CONFIG
             val gateFuncMatch = Regex("""window\.NP_GATE\s*=\s*(function\([^)]+\)\{.*?\});""").find(iframeHtml)
             val gateFunc = gateFuncMatch?.groupValues?.get(1)
 
-            // 2. Extract NP_CONFIG
             val configMatch = Regex("""window\.NP_CONFIG\s*=\s*(\{.*?\});\s*(?:window\.|</script>)""").find(iframeHtml)
-                ?: return false
-            val config = tryParseJson<NpConfig>(configMatch.groupValues[1]) ?: return false
+                ?: return false to false
+            val config = tryParseJson<NpConfig>(configMatch.groupValues[1]) ?: return false to false
 
-            val gateN = config.gate?.n ?: return false
+            val gateN = config.gate?.n ?: return false to false
             val gateB = config.gate.b ?: 12
 
-            // 3. Solve gate proof of work
             val pVal = if (gateFunc != null) {
                 solveDynamicGate(gateFunc, gateN)
             } else {
                 solveFallbackGate(gateN, gateB)
-            } ?: return false
+            } ?: return false to false
 
-            // 4. Construct and emit master HLS playlist
-            val rawMaster = config.sources?.firstOrNull()?.master ?: return false
+            val rawMaster = config.sources?.firstOrNull()?.master ?: return false to false
             val masterUrl = "$rawMaster&p=$pVal"
 
             callback.invoke(
-                ExtractorLink(
+                newExtractorLink(
                     source = this.name,
-                    name = "$name - $label",
+                    name = "$name - $label (Stream)",
                     url = masterUrl,
-                    referer = "https://four.pichive.online/",
-                    quality = Qualities.P1080.value,
-                    type = ExtractorLinkType.M3U8,
-                    headers = mapOf(
-                        "Referer" to "https://four.pichive.online/",
-                        "Origin" to "https://four.pichive.online",
-                        "User-Agent" to USER_AGENT
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$origin/"
+                    this.headers = mapOf(
+                        "referer" to "$origin/",
+                        "origin" to origin,
+                        "user-agent" to USER_AGENT
                     )
-                )
+                    // Lower priority than muxed downloadable links so CloudStream downloads muxed first
+                    this.quality = Qualities.P720.value
+                }
             )
 
-            // 5. Emit subtitles with token appended
             config.subtitles?.forEach { sub ->
                 val subUrl = sub.url ?: return@forEach
                 val subLabel = sub.label ?: sub.lang ?: "Altyazı"
@@ -269,10 +353,111 @@ class DizillaProvider : MainAPI() {
                 )
             }
 
-            true
+            true to false
         } catch (_: Exception) {
-            false
+            false to false
         }
+    }
+
+    private suspend fun searchTmdbTvId(title: String): String? {
+        return try {
+            val encoded = URLEncoder.encode(title.trim(), "UTF-8")
+            val json = app.get(
+                "https://api.themoviedb.org/3/search/tv?api_key=$TMDB_KEY&query=$encoded",
+                timeout = 10L
+            ).text
+            Regex(""""id"\s*:\s*(\d+)""").find(json)?.groupValues?.get(1)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun extractHexaMuxed(
+        tmdbId: String,
+        season: Int,
+        episode: Int,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val capHeaders = mapOf(
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Origin" to "https://hexa.su",
+            "Referer" to "https://hexa.su/",
+            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 OPR/129.0.0.0 (Edition std-2)"
+        )
+        val chText = app.post("https://cap.hexa.su/15d2cf0395/challenge", headers = capHeaders, timeout = 10L).text
+        val chMap = tryParseJson<Map<String, Any?>>(chText) ?: return false
+
+        val encText = app.post(
+            "https://enc-dec.app/api/enc-hexa",
+            headers = mapOf("User-Agent" to USER_AGENT),
+            json = mapOf("challenge_data" to chMap),
+            timeout = 15L
+        ).text
+        val encResult = tryParseJson<Map<String, Any?>>(encText)?.get("result") ?: return false
+
+        val redeemText = app.post(
+            "https://cap.hexa.su/15d2cf0395/redeem",
+            headers = capHeaders,
+            json = encResult,
+            timeout = 10L
+        ).text
+        val capToken = tryParseJson<Map<String, Any?>>(redeemText)?.get("token")?.toString() ?: return false
+
+        val keyBytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(keyBytes)
+        val apiKey = keyBytes.joinToString("") { "%02x".format(it) }
+
+        val encrypted = app.get(
+            "https://theemoviedb.hexa.su/api/tmdb/tv/$tmdbId/season/$season/episode/$episode/images",
+            headers = mapOf(
+                "User-Agent" to USER_AGENT,
+                "Referer" to "https://hexa.su/",
+                "Accept" to "text/plain",
+                "X-Fingerprint-Lite" to "e9136c41504646444",
+                "X-Cap-Token" to capToken,
+                "X-Api-Key" to apiKey
+            ),
+            timeout = 15L
+        ).text
+
+        val decText = app.post(
+            "https://enc-dec.app/api/dec-hexa",
+            headers = mapOf("User-Agent" to USER_AGENT),
+            json = mapOf("text" to encrypted, "key" to apiKey),
+            timeout = 15L
+        ).text
+        val decResp = tryParseJson<HexaDecResponse>(decText) ?: return false
+        val streamHeaders = mapOf(
+            "user-agent" to USER_AGENT,
+            "referer" to "https://hexa.su/",
+            "origin" to "https://hexa.su"
+        )
+        var added = false
+        decResp.result?.sources?.forEach { src ->
+            val streamUrl = src.url ?: return@forEach
+            val srv = src.server?.lowercase() ?: ""
+            if (srv == "echo") return@forEach
+            try {
+                val res = app.get(streamUrl, headers = streamHeaders, timeout = 8L)
+                if (res.code != 200) return@forEach
+                val body = res.text
+                if (!body.contains("#EXTM3U") || body.contains("#EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)) return@forEach
+                callback.invoke(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "$name - Downloadable (${srv.uppercase()} + TR Altyazı)",
+                        url = streamUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "https://hexa.su/"
+                        this.headers = streamHeaders
+                        this.quality = Qualities.P1080.value
+                    }
+                )
+                added = true
+            } catch (_: Exception) {}
+        }
+        return added
     }
 
     /**
@@ -369,22 +554,12 @@ class DizillaProvider : MainAPI() {
         return Interceptor { chain ->
             val request = chain.request()
             val builder = request.newBuilder()
-            val url = request.url.toString()
-
-            if (url.contains("pichive") || url.contains(".com/f/") || url.contains("hotlinger")) {
-                builder.header("Referer", "https://four.pichive.online/")
-                builder.header("Origin", "https://four.pichive.online")
-                builder.header("User-Agent", USER_AGENT)
-            } else {
-                val referer = if (extractorLink.referer.isNotBlank()) extractorLink.referer else "$mainUrl/"
-                builder.header("Referer", referer)
-                builder.header("User-Agent", USER_AGENT)
-            }
-
+            val referer = extractorLink.referer.ifBlank { "$mainUrl/" }
+            builder.header("Referer", referer)
+            builder.header("User-Agent", USER_AGENT)
             extractorLink.headers.forEach { (key, value) ->
                 builder.header(key, value)
             }
-
             chain.proceed(builder.build())
         }
     }
@@ -498,6 +673,40 @@ class DizillaProvider : MainAPI() {
     data class NpSubtitle(
         @JsonProperty("label") val label: String? = null,
         @JsonProperty("lang") val lang: String? = null,
+        @JsonProperty("url") val url: String? = null,
+    )
+
+    data class Source2Response(
+        @JsonProperty("state") val state: Boolean? = null,
+        @JsonProperty("playlist") val playlist: List<Source2Playlist>? = null,
+    )
+
+    data class Source2Playlist(
+        @JsonProperty("sources") val sources: List<Source2Stream>? = null,
+        @JsonProperty("tracks") val tracks: List<Source2Track>? = null,
+    )
+
+    data class Source2Stream(
+        @JsonProperty("file") val file: String? = null,
+        @JsonProperty("title") val title: String? = null,
+    )
+
+    data class Source2Track(
+        @JsonProperty("file") val file: String? = null,
+        @JsonProperty("label") val label: String? = null,
+        @JsonProperty("kind") val kind: String? = null,
+    )
+
+    data class HexaDecResponse(
+        @JsonProperty("result") val result: HexaResult? = null,
+    )
+
+    data class HexaResult(
+        @JsonProperty("sources") val sources: List<HexaSource>? = null,
+    )
+
+    data class HexaSource(
+        @JsonProperty("server") val server: String? = null,
         @JsonProperty("url") val url: String? = null,
     )
 }
